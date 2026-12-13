@@ -1,478 +1,379 @@
-const TELEGRAM_TOKEN = process.env.BOT_TOKEN;
-const ADMIN_ID = String(process.env.ADMIN_ID);
-
 const { connectLambda, getStore } = require("@netlify/blobs");
 
-const API = `https://api.telegram.org/bot${TELEGRAM_TOKEN}`;
+const TOKEN = process.env.BOT_TOKEN;
+const ADMIN_ID = String(process.env.ADMIN_ID || "");
+const API = `https://api.telegram.org/bot${TOKEN}`;
+
+let store;
+
+async function db() {
+  if (!store) store = getStore("methods-database");
+  return store;
+}
+
+async function read(key, fallback) {
+  const s = await db();
+  return (await s.get(key, { type: "json" })) ?? fallback;
+}
+
+async function write(key, value) {
+  const s = await db();
+  await s.setJSON(key, value);
+}
 
 async function tg(method, data) {
-  const res = await fetch(`${API}/${method}`, {
+  const r = await fetch(`${API}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data)
   });
-
-  return res.json();
+  return r.json();
 }
 
-async function getData(store) {
-  return await store.get("database", { type: "json" }) || {
-    categories: {},
-    pending: {},
-    deletions: []
-  };
-}
-
-async function saveData(store, data) {
-  await store.setJSON("database", data);
-}
-
-function isAdmin(id) {
-  return String(id) === ADMIN_ID;
-}
-
-function adminKeyboard() {
-  return {
-    inline_keyboard: [
-      [{ text: "➕ Add Category", callback_data: "addcat" }],
-      [{ text: "✏️ Rename Category", callback_data: "renamecat" }],
-      [{ text: "🗑 Delete Category", callback_data: "deletecat" }],
-      [{ text: "➕ Add Method", callback_data: "addmethod" }],
-      [{ text: "✏️ Edit Method", callback_data: "editmethod" }],
-      [{ text: "🗑 Delete Method", callback_data: "deletemethod" }],
-      [{ text: "📚 View Categories", callback_data: "viewcats" }]
-    ]
-  };
-}
-
-async function sendAdminPanel(chatId) {
-  await tg("sendMessage", {
+async function send(chatId, text, extra = {}) {
+  const result = await tg("sendMessage", {
     chat_id: chatId,
-    text: "👑 METHODS BOT ADMIN PANEL\n\nSelect an option:",
-    reply_markup: adminKeyboard()
+    text,
+    protect_content: true,
+    ...extra
   });
-}
 
-function categoryButtons(data, prefix) {
-  return Object.keys(data.categories).map((name, i) => [{
-    text: name,
-    callback_data: `${prefix}:${i}`
-  }]);
-}
-
-function methodButtons(data, prefix) {
-  const buttons = [];
-
-  Object.entries(data.categories).forEach(([category, methods], ci) => {
-    Object.keys(methods).forEach((title, mi) => {
-      buttons.push([{
-        text: `${category} / ${title}`.slice(0, 60),
-        callback_data: `${prefix}:${ci}:${mi}`
-      }]);
+  if (result.ok && result.result?.message_id) {
+    const queue = await read("delete_queue", []);
+    queue.push({
+      chat_id: chatId,
+      message_id: result.result.message_id,
+      delete_at: Date.now() + 60 * 60 * 1000
     });
-  });
+    await write("delete_queue", queue);
+  }
 
-  return buttons;
+  return result;
+}
+
+const isAdmin = id => String(id) === ADMIN_ID;
+
+function buttons(rows) {
+  return { inline_keyboard: rows };
+}
+
+async function notifyAdmin(user) {
+  const users = await read("users", {});
+  const id = String(user.id);
+
+  if (users[id]?.notified) return;
+
+  users[id] = {
+    ...users[id],
+    id,
+    name: [user.first_name, user.last_name].filter(Boolean).join(" "),
+    username: user.username || "",
+    banned: false,
+    notified: true
+  };
+
+  await write("users", users);
+
+  if (ADMIN_ID) {
+    await send(ADMIN_ID,
+      `New user started the bot\n\nName: ${users[id].name}\nID: ${id}\nUsername: @${user.username || "Not set"}\nProfile: tg://user?id=${id}`
+    );
+  }
+}
+
+async function home(chatId, userId) {
+  const cats = await read("categories", []);
+
+  const rows = cats.map(c => [{
+    text: c.name,
+    callback_data: `cat:${c.id}`
+  }]);
+
+  if (isAdmin(userId)) {
+    rows.push([{ text: "⚙️ Admin Panel", callback_data: "admin" }]);
+  }
+
+  rows.push([{ text: "🔄 Refresh", callback_data: "home" }]);
+
+  await send(chatId, "📚 METHODS BOT\n\nSelect a category:", {
+    reply_markup: buttons(rows)
+  });
+}
+
+async function showCategory(chatId, categoryId) {
+  const cats = await read("categories", []);
+  const methods = await read("methods", []);
+
+  const category = cats.find(c => c.id === categoryId);
+  if (!category) return send(chatId, "Category not found.");
+
+  const items = methods.filter(m => m.category === categoryId);
+
+  const rows = items.map(m => [{
+    text: m.title,
+    callback_data: `method:${m.id}`
+  }]);
+
+  rows.push([{ text: "⬅️ Back", callback_data: "home" }]);
+
+  await send(chatId, `📂 ${category.name}\n\nSelect a method:`, {
+    reply_markup: buttons(rows)
+  });
+}
+
+async function showMethod(chatId, methodId) {
+  const methods = await read("methods", []);
+  const method = methods.find(m => m.id === methodId);
+
+  if (!method) return send(chatId, "Method not found.");
+
+  await send(chatId, `📖 ${method.title}\n\n${method.body}`, {
+    reply_markup: buttons([
+      [{ text: "⬅️ Back", callback_data: `cat:${method.category}` }],
+      [{ text: "🏠 Home", callback_data: "home" }]
+    ])
+  });
+}
+
+async function adminPanel(chatId) {
+  await send(chatId, "⚙️ ADMIN PANEL\n\nChoose an action:", {
+    reply_markup: buttons([
+      [{ text: "➕ Add Category", callback_data: "addcat" }],
+      [{ text: "➕ Add Method", callback_data: "addmethod" }],
+      [{ text: "📝 Manage Categories", callback_data: "managecats" }],
+      [{ text: "📝 Manage Methods", callback_data: "managemethods" }],
+      [{ text: "👥 Users List", callback_data: "users" }],
+      [{ text: "🏠 Home", callback_data: "home" }]
+    ])
+  });
+}
+
+async function callback(q) {
+  const data = q.data;
+  const chatId = q.message.chat.id;
+  const userId = q.from.id;
+
+  await tg("answerCallbackQuery", { callback_query_id: q.id });
+
+  if (data === "home") return home(chatId, userId);
+
+  if (data.startsWith("cat:")) {
+    return showCategory(chatId, data.slice(4));
+  }
+
+  if (data.startsWith("method:")) {
+    return showMethod(chatId, data.slice(7));
+  }
+
+  if (!isAdmin(userId)) return;
+
+  if (data === "admin") return adminPanel(chatId);
+
+  if (data === "addcat") {
+    await write(`state_${userId}`, { action: "addcat" });
+    return send(chatId, "Send the new category name:");
+  }
+
+  if (data === "addmethod") {
+    const cats = await read("categories", []);
+
+    if (!cats.length) {
+      return send(chatId, "First create a category.");
+    }
+
+    return send(chatId, "Select category:", {
+      reply_markup: buttons(cats.map(c => [{
+        text: c.name,
+        callback_data: `pickcat:${c.id}`
+      }]))
+    });
+  }
+
+  if (data.startsWith("pickcat:")) {
+    await write(`state_${userId}`, {
+      action: "method_title",
+      category: data.slice(8)
+    });
+    return send(chatId, "Send the method title:");
+  }
+
+  if (data === "managecats") {
+    const cats = await read("categories", []);
+    const rows = cats.map(c => [
+      { text: `🗑 ${c.name}`, callback_data: `delcat:${c.id}` }
+    ]);
+    rows.push([{ text: "⬅️ Admin Panel", callback_data: "admin" }]);
+
+    return send(chatId, "Select a category to delete:", {
+      reply_markup: buttons(rows)
+    });
+  }
+
+  if (data.startsWith("delcat:")) {
+    const id = data.slice(7);
+    const cats = await read("categories", []);
+    const methods = await read("methods", []);
+
+    await write("categories", cats.filter(c => c.id !== id));
+    await write("methods", methods.filter(m => m.category !== id));
+
+    return send(chatId, "Category and its methods deleted.");
+  }
+
+  if (data === "managemethods") {
+    const methods = await read("methods", []);
+    const rows = methods.map(m => [
+      { text: `🗑 ${m.title}`, callback_data: `delmethod:${m.id}` }
+    ]);
+    rows.push([{ text: "⬅️ Admin Panel", callback_data: "admin" }]);
+
+    return send(chatId, "Select a method to delete:", {
+      reply_markup: buttons(rows)
+    });
+  }
+
+  if (data.startsWith("delmethod:")) {
+    const id = data.slice(10);
+    const methods = await read("methods", []);
+
+    await write("methods", methods.filter(m => m.id !== id));
+    return send(chatId, "Method deleted.");
+  }
+
+  if (data === "users") {
+    const users = await read("users", {});
+    const ids = Object.keys(users);
+
+    if (!ids.length) return send(chatId, "No users yet.");
+
+    for (const id of ids.slice(0, 30)) {
+      const u = users[id];
+
+      await send(chatId,
+        `👤 ${u.name || "User"}\nID: ${id}\nUsername: @${u.username || "Not set"}\nStatus: ${u.banned ? "BANNED" : "ACTIVE"}`,
+        {
+          reply_markup: buttons([[
+            {
+              text: u.banned ? "Unban" : "Ban",
+              callback_data: `ban:${id}`
+            }
+          ]])
+        }
+      );
+    }
+    return;
+  }
+
+  if (data.startsWith("ban:")) {
+    const id = data.slice(4);
+    const users = await read("users", {});
+
+    if (!users[id]) return send(chatId, "User not found.");
+
+    users[id].banned = !users[id].banned;
+    await write("users", users);
+
+    return send(chatId, `User ${users[id].banned ? "banned" : "unbanned"}.`);
+  }
+}
+
+async function message(msg) {
+  const chatId = msg.chat.id;
+  const userId = msg.from.id;
+  const text = msg.text || "";
+
+  if (!msg.from || msg.chat.type !== "private") return;
+
+  if (!isAdmin(userId)) {
+    const users = await read("users", {});
+    if (users[String(userId)]?.banned) {
+      return send(chatId, "You are blocked from using this bot.");
+    }
+  }
+
+  await notifyAdmin(msg.from);
+
+  if (text === "/start") return home(chatId, userId);
+
+  if (text === "/panel" && isAdmin(userId)) {
+    return adminPanel(chatId);
+  }
+
+  const state = await read(`state_${userId}`, null);
+
+  if (state && isAdmin(userId)) {
+    if (state.action === "addcat") {
+      const cats = await read("categories", []);
+      cats.push({
+        id: Date.now().toString(),
+        name: text.slice(0, 60)
+      });
+
+      await write("categories", cats);
+      await write(`state_${userId}`, null);
+      return send(chatId, "✅ Category added.");
+    }
+
+    if (state.action === "method_title") {
+      await write(`state_${userId}`, {
+        action: "method_body",
+        category: state.category,
+        title: text.slice(0, 100)
+      });
+      return send(chatId, "Now send the complete method content:");
+    }
+
+    if (state.action === "method_body") {
+      const methods = await read("methods", []);
+
+      methods.push({
+        id: Date.now().toString(),
+        category: state.category,
+        title: state.title,
+        body: text.slice(0, 3500)
+      });
+
+      await write("methods", methods);
+      await write(`state_${userId}`, null);
+
+      return send(chatId, "✅ Method added.");
+    }
+  }
+
+  if (text === "/users" && isAdmin(userId)) {
+    return send(chatId, "Open Admin Panel → Users List.");
+  }
+
+  if (msg.photo || msg.document) {
+    return send(chatId, "Please send text for this action.");
+  }
+
+  return send(chatId, "Use /start to open the bot.");
 }
 
 exports.handler = async (event) => {
-  if (event.httpMethod !== "POST") {
-    return { statusCode: 200, body: "Bot is running" };
-  }
-
   try {
-    if (!TELEGRAM_TOKEN || !ADMIN_ID) {
-      throw new Error("BOT_TOKEN or ADMIN_ID missing");
+    await connectLambda(event);
+
+    if (!TOKEN) {
+      return { statusCode: 500, body: "BOT_TOKEN missing" };
     }
 
-    // Important: Initialize Blobs for Lambda-compatible functions.
-    connectLambda(event);
-
-    const store = getStore("methods-database");
-    const data = await getData(store);
+    if (event.httpMethod !== "POST") {
+      return { statusCode: 200, body: "METHODS BOT ACTIVE" };
+    }
 
     const update = JSON.parse(event.body || "{}");
 
-    // MESSAGE HANDLER
-    if (update.message) {
-      const msg = update.message;
-      const chatId = msg.chat.id;
-      const userId = msg.from.id;
-      const text = msg.text || "";
-
-      if (text === "/start") {
-        const buttons = categoryButtons(data, "cat");
-
-        await tg("sendMessage", {
-          chat_id: chatId,
-          text: "👋 Welcome to Methods Bot!\n\nSelect your category:",
-          reply_markup: { inline_keyboard: buttons }
-        });
-      }
-
-      if (text === "/admin" && isAdmin(userId)) {
-        await sendAdminPanel(chatId);
-      }
-
-      if (text === "/cancel" && isAdmin(userId)) {
-        delete data.pending[userId];
-        await saveData(store, data);
-
-        await tg("sendMessage", {
-          chat_id: chatId,
-          text: "❌ Action cancelled."
-        });
-      }
-
-      // ADMIN INPUT
-      if (isAdmin(userId) && data.pending[userId] && text && !text.startsWith("/")) {
-        const state = data.pending[userId];
-
-        if (state.action === "addcat") {
-          if (data.categories[text]) {
-            await tg("sendMessage", {
-              chat_id: chatId,
-              text: "This category already exists."
-            });
-          } else {
-            data.categories[text] = {};
-            delete data.pending[userId];
-            await saveData(store, data);
-
-            await tg("sendMessage", {
-              chat_id: chatId,
-              text: "✅ Category created successfully!"
-            });
-
-            await sendAdminPanel(chatId);
-          }
-        }
-
-        else if (state.action === "renamecat") {
-          const oldName = state.category;
-
-          if (data.categories[text]) {
-            await tg("sendMessage", {
-              chat_id: chatId,
-              text: "This category already exists."
-            });
-          } else {
-            data.categories[text] = data.categories[oldName];
-            delete data.categories[oldName];
-            delete data.pending[userId];
-
-            await saveData(store, data);
-
-            await tg("sendMessage", {
-              chat_id: chatId,
-              text: "✅ Category renamed!"
-            });
-
-            await sendAdminPanel(chatId);
-          }
-        }
-
-        else if (state.action === "addtitle") {
-          state.title = text;
-          state.action = "addcontent";
-
-          await saveData(store, data);
-
-          await tg("sendMessage", {
-            chat_id: chatId,
-            text: "📝 Now send the COMPLETE method content."
-          });
-        }
-
-        else if (state.action === "addcontent") {
-          data.categories[state.category][state.title] = text;
-
-          delete data.pending[userId];
-          await saveData(store, data);
-
-          await tg("sendMessage", {
-            chat_id: chatId,
-            text: "✅ Method added successfully!"
-          });
-
-          await sendAdminPanel(chatId);
-        }
-
-        else if (state.action === "edit") {
-          data.categories[state.category][state.title] = text;
-
-          delete data.pending[userId];
-          await saveData(store, data);
-
-          await tg("sendMessage", {
-            chat_id: chatId,
-            text: "✅ Method updated successfully!"
-          });
-
-          await sendAdminPanel(chatId);
-        }
-      }
-    }
-
-    // BUTTON HANDLER
     if (update.callback_query) {
-      const q = update.callback_query;
-      const chatId = q.message.chat.id;
-      const userId = q.from.id;
-      const value = q.data;
-
-      await tg("answerCallbackQuery", {
-        callback_query_id: q.id
-      });
-
-      if (!isAdmin(userId) && (
-        value === "addcat" ||
-        value === "addmethod" ||
-        value === "editmethod" ||
-        value === "deletemethod" ||
-        value === "renamecat" ||
-        value === "deletecat" ||
-        value === "viewcats"
-      )) {
-        return { statusCode: 200, body: "OK" };
-      }
-
-      if (value === "addcat" && isAdmin(userId)) {
-        data.pending[userId] = { action: "addcat" };
-        await saveData(store, data);
-
-        await tg("sendMessage", {
-          chat_id: chatId,
-          text: "✏️ Send the new category name.\n\n/cancel to cancel."
-        });
-      }
-
-      else if (value === "addmethod" && isAdmin(userId)) {
-        await tg("sendMessage", {
-          chat_id: chatId,
-          text: "Select category:",
-          reply_markup: {
-            inline_keyboard: categoryButtons(data, "addcatmethod")
-          }
-        });
-      }
-
-      else if (value.startsWith("addcatmethod:") && isAdmin(userId)) {
-        const ci = Number(value.split(":")[1]);
-        const category = Object.keys(data.categories)[ci];
-
-        if (!category) return { statusCode: 200, body: "OK" };
-
-        data.pending[userId] = {
-          action: "addtitle",
-          category
-        };
-
-        await saveData(store, data);
-
-        await tg("sendMessage", {
-          chat_id: chatId,
-          text: "✏️ Send the method heading."
-        });
-      }
-
-      else if (value === "editmethod" && isAdmin(userId)) {
-        await tg("sendMessage", {
-          chat_id: chatId,
-          text: "Select method to edit:",
-          reply_markup: {
-            inline_keyboard: methodButtons(data, "edit")
-          }
-        });
-      }
-
-      else if (value.startsWith("edit:") && isAdmin(userId)) {
-        const [, ci, mi] = value.split(":");
-
-        const category = Object.keys(data.categories)[Number(ci)];
-        const title = Object.keys(data.categories[category] || {})[Number(mi)];
-
-        if (!category || !title) return { statusCode: 200, body: "OK" };
-
-        data.pending[userId] = {
-          action: "edit",
-          category,
-          title
-        };
-
-        await saveData(store, data);
-
-        await tg("sendMessage", {
-          chat_id: chatId,
-          text: `Send replacement content for:\n${title}`
-        });
-      }
-
-      else if (value === "deletemethod" && isAdmin(userId)) {
-        await tg("sendMessage", {
-          chat_id: chatId,
-          text: "Select method to delete:",
-          reply_markup: {
-            inline_keyboard: methodButtons(data, "delmethod")
-          }
-        });
-      }
-
-      else if (value.startsWith("delmethod:") && isAdmin(userId)) {
-        const [, ci, mi] = value.split(":");
-
-        const category = Object.keys(data.categories)[Number(ci)];
-        const title = Object.keys(data.categories[category] || {})[Number(mi)];
-
-        if (category && title) {
-          delete data.categories[category][title];
-          await saveData(store, data);
-        }
-
-        await tg("sendMessage", {
-          chat_id: chatId,
-          text: "🗑 Method deleted."
-        });
-
-        await sendAdminPanel(chatId);
-      }
-
-      else if (value === "renamecat" && isAdmin(userId)) {
-        await tg("sendMessage", {
-          chat_id: chatId,
-          text: "Select category:",
-          reply_markup: {
-            inline_keyboard: categoryButtons(data, "rename")
-          }
-        });
-      }
-
-      else if (value.startsWith("rename:") && isAdmin(userId)) {
-        const ci = Number(value.split(":")[1]);
-        const category = Object.keys(data.categories)[ci];
-
-        if (category) {
-          data.pending[userId] = {
-            action: "renamecat",
-            category
-          };
-
-          await saveData(store, data);
-
-          await tg("sendMessage", {
-            chat_id: chatId,
-            text: "Send the new category name."
-          });
-        }
-      }
-
-      else if (value === "deletecat" && isAdmin(userId)) {
-        await tg("sendMessage", {
-          chat_id: chatId,
-          text: "Select category to delete:",
-          reply_markup: {
-            inline_keyboard: categoryButtons(data, "delcat")
-          }
-        });
-      }
-
-      else if (value.startsWith("delcat:") && isAdmin(userId)) {
-        const ci = Number(value.split(":")[1]);
-        const category = Object.keys(data.categories)[ci];
-
-        if (category) {
-          delete data.categories[category];
-          await saveData(store, data);
-        }
-
-        await tg("sendMessage", {
-          chat_id: chatId,
-          text: "🗑 Category deleted."
-        });
-
-        await sendAdminPanel(chatId);
-      }
-
-      else if (value === "viewcats" && isAdmin(userId)) {
-        await tg("sendMessage", {
-          chat_id: chatId,
-          text: "📚 Categories:\n\n" +
-            (Object.keys(data.categories).join("\n") || "No categories yet.")
-        });
-      }
-
-      else if (value.startsWith("cat:")) {
-        const ci = Number(value.split(":")[1]);
-        const category = Object.keys(data.categories)[ci];
-
-        if (!category) return { statusCode: 200, body: "OK" };
-
-        const methods = Object.keys(data.categories[category]);
-
-        const buttons = methods.map((title, mi) => [{
-          text: title,
-          callback_data: `method:${ci}:${mi}`
-        }]);
-
-        buttons.push([{
-          text: "🏠 Main Menu",
-          callback_data: "home"
-        }]);
-
-        await tg("sendMessage", {
-          chat_id: chatId,
-          text: `📂 ${category}\n\nSelect a method:`,
-          reply_markup: { inline_keyboard: buttons }
-        });
-      }
-
-      else if (value.startsWith("method:")) {
-        const [, ci, mi] = value.split(":");
-
-        const category = Object.keys(data.categories)[Number(ci)];
-        const title = Object.keys(data.categories[category] || {})[Number(mi)];
-
-        if (!category || !title) return { statusCode: 200, body: "OK" };
-
-        const content = data.categories[category][title];
-
-        const result = await tg("sendMessage", {
-          chat_id: chatId,
-          text: `📌 ${title}\n\n${content}`,
-          protect_content: !isAdmin(userId)
-        });
-
-        // Save user message for scheduled deletion.
-        if (!isAdmin(userId) && result.ok) {
-          data.deletions.push({
-            chat_id: chatId,
-            message_id: result.result.message_id,
-            delete_at: Date.now() + 3600000
-          });
-
-          await saveData(store, data);
-        }
-      }
-
-      else if (value === "home") {
-        await tg("sendMessage", {
-          chat_id: chatId,
-          text: "🏠 Main Menu",
-          reply_markup: {
-            inline_keyboard: categoryButtons(data, "cat")
-          }
-        });
-      }
+      await callback(update.callback_query);
+    } else if (update.message) {
+      await message(update.message);
     }
 
     return { statusCode: 200, body: "OK" };
-
   } catch (error) {
     console.error("BOT ERROR:", error);
-
-    return {
-      statusCode: 500,
-      body: "Internal error"
-    };
+    return { statusCode: 500, body: "ERROR" };
   }
 };
