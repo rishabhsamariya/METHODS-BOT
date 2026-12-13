@@ -1,65 +1,83 @@
 const { connectLambda, getStore } = require("@netlify/blobs");
 
 const TOKEN = process.env.BOT_TOKEN;
-const ADMIN = String(process.env.ADMIN_ID || "");
+const ADMIN_ID = String(process.env.ADMIN_ID || "");
 const API = `https://api.telegram.org/bot${TOKEN}`;
 
 let store;
 
-async function database() {
-  if (!store) store = getStore("methods-database");
+function isAdmin(id) {
+  return String(id) === ADMIN_ID;
+}
 
-  let data = await store.get("database", { type: "json" });
+async function getDB(event) {
+  connectLambda(event);
 
-  if (!data) {
-    data = {
-      categories: {},
-      methods: {},
-      users: {},
-      pending: {}
-    };
-    await store.setJSON("database", data);
+  if (!store) {
+    store = getStore("methods-database");
   }
 
-  return data;
+  let db = await store.get("database", { type: "json" });
+
+  if (!db || typeof db !== "object") db = {};
+
+  db.categories ||= {};
+  db.methods ||= {};
+  db.users ||= {};
+  db.pending ||= {};
+
+  return db;
 }
 
-async function save(data) {
-  await store.setJSON("database", data);
+async function saveDB(db) {
+  await store.setJSON("database", db);
 }
 
-async function tg(method, data) {
-  const r = await fetch(`${API}/${method}`, {
+async function telegram(method, data) {
+  const response = await fetch(`${API}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data)
   });
-  return r.json();
+
+  const result = await response.json();
+
+  if (!result.ok) {
+    console.error("Telegram API:", result.description);
+  }
+
+  return result;
 }
 
-async function send(id, text, extra = {}) {
-  return tg("sendMessage", {
-    chat_id: id,
+async function send(chat, text, extra = {}) {
+  return telegram("sendMessage", {
+    chat_id: chat,
     text,
     protect_content: true,
     ...extra
   });
 }
 
-const admin = id => String(id) === ADMIN;
+function keyboard(rows) {
+  return { inline_keyboard: rows };
+}
 
-const keyboard = rows => ({ inline_keyboard: rows });
-
+// MAIN MENU
 async function home(chat, user) {
-  const db = await database();
+  const db = await getDB(global.currentEvent);
 
-  const rows = Object.values(db.categories).map(c => [{
+  const categories = Object.values(db.categories);
+
+  const rows = categories.map(c => [{
     text: c.name,
     callback_data: `cat:${c.id}`
   }]);
 
-  if (admin(user)) {
-    rows.push([{ text: "⚙️ Admin Panel", callback_data: "admin" }]);
+  if (isAdmin(user)) {
+    rows.push([{
+      text: "⚙️ Admin Panel",
+      callback_data: "admin"
+    }]);
   }
 
   await send(chat, "📚 ALL PAID METHODS\n\nSelect a category:", {
@@ -67,11 +85,15 @@ async function home(chat, user) {
   });
 }
 
-async function category(chat, id) {
-  const db = await database();
-  const c = db.categories[id];
+// CATEGORY MENU
+async function showCategory(chat, id) {
+  const db = await getDB(global.currentEvent);
 
-  if (!c) return send(chat, "Category not found.");
+  const category = db.categories[id];
+
+  if (!category) {
+    return send(chat, "Category not found.");
+  }
 
   const methods = Object.values(db.methods)
     .filter(m => m.category === id);
@@ -81,29 +103,43 @@ async function category(chat, id) {
     callback_data: `method:${m.id}`
   }]);
 
-  rows.push([{ text: "⬅️ Back", callback_data: "home" }]);
+  rows.push([{
+    text: "⬅️ Back",
+    callback_data: "home"
+  }]);
 
-  await send(chat, `📂 ${c.name}\n\nSelect a method:`, {
+  await send(chat, `📂 ${category.name}\n\nSelect a method:`, {
     reply_markup: keyboard(rows)
   });
 }
 
+// METHOD SCRIPT
 async function showMethod(chat, id) {
-  const db = await database();
-  const m = db.methods[id];
+  const db = await getDB(global.currentEvent);
 
-  if (!m) return send(chat, "Method not found.");
+  const method = db.methods[id];
 
-  await send(chat, `📖 ${m.title}\n\n${m.body}`, {
+  if (!method) {
+    return send(chat, "Method not found.");
+  }
+
+  await send(chat, `📖 ${method.title}\n\n${method.body}`, {
     reply_markup: keyboard([
-      [{ text: "⬅️ Back", callback_data: `cat:${m.category}` }],
-      [{ text: "🏠 Home", callback_data: "home" }]
+      [{
+        text: "⬅️ Back",
+        callback_data: `cat:${method.category}`
+      }],
+      [{
+        text: "🏠 Home",
+        callback_data: "home"
+      }]
     ])
   });
 }
 
-async function panel(chat) {
-  await send(chat, "⚙️ ADMIN PANEL", {
+// ADMIN PANEL
+async function adminPanel(chat) {
+  await send(chat, "⚙️ ADMIN PANEL\n\nChoose an action:", {
     reply_markup: keyboard([
       [{ text: "➕ Add Category", callback_data: "addcat" }],
       [{ text: "➕ Add Method", callback_data: "addmethod" }],
@@ -115,49 +151,54 @@ async function panel(chat) {
   });
 }
 
-async function callback(q) {
+// CALLBACKS
+async function handleCallback(q, event) {
   const chat = q.message.chat.id;
   const user = q.from.id;
   const action = q.data;
 
-  await tg("answerCallbackQuery", {
+  await telegram("answerCallbackQuery", {
     callback_query_id: q.id
   });
 
   if (action === "home") return home(chat, user);
 
   if (action.startsWith("cat:")) {
-    return category(chat, action.slice(4));
+    return showCategory(chat, action.slice(4));
   }
 
   if (action.startsWith("method:")) {
     return showMethod(chat, action.slice(7));
   }
 
-  if (!admin(user)) return;
+  if (!isAdmin(user)) return;
 
-  const db = await database();
+  const db = await getDB(event);
 
-  if (action === "admin") return panel(chat);
+  if (action === "admin") {
+    return adminPanel(chat);
+  }
 
   if (action === "addcat") {
     db.pending[user] = { action: "category" };
-    await save(db);
-    return send(chat, "Send category name:");
+    await saveDB(db);
+    return send(chat, "Send the category name:");
   }
 
   if (action === "addmethod") {
-    const cats = Object.values(db.categories);
+    const categories = Object.values(db.categories);
 
-    if (!cats.length) {
-      return send(chat, "First add a category.");
+    if (!categories.length) {
+      return send(chat, "First create a category.");
     }
 
     return send(chat, "Select category:", {
-      reply_markup: keyboard(cats.map(c => [{
-        text: c.name,
-        callback_data: `pick:${c.id}`
-      }]))
+      reply_markup: keyboard(
+        categories.map(c => [{
+          text: c.name,
+          callback_data: `pick:${c.id}`
+        }])
+      )
     });
   }
 
@@ -166,7 +207,8 @@ async function callback(q) {
       action: "title",
       category: action.slice(5)
     };
-    await save(db);
+
+    await saveDB(db);
     return send(chat, "Send method title:");
   }
 
@@ -176,6 +218,11 @@ async function callback(q) {
       callback_data: `dc:${c.id}`
     }]);
 
+    rows.push([{
+      text: "⬅️ Back",
+      callback_data: "admin"
+    }]);
+
     return send(chat, "Select category to delete:", {
       reply_markup: keyboard(rows)
     });
@@ -183,13 +230,16 @@ async function callback(q) {
 
   if (action.startsWith("dc:")) {
     const id = action.slice(3);
+
     delete db.categories[id];
 
     for (const m of Object.values(db.methods)) {
-      if (m.category === id) delete db.methods[m.id];
+      if (m.category === id) {
+        delete db.methods[m.id];
+      }
     }
 
-    await save(db);
+    await saveDB(db);
     return send(chat, "Category deleted.");
   }
 
@@ -199,6 +249,11 @@ async function callback(q) {
       callback_data: `dm:${m.id}`
     }]);
 
+    rows.push([{
+      text: "⬅️ Back",
+      callback_data: "admin"
+    }]);
+
     return send(chat, "Select method to delete:", {
       reply_markup: keyboard(rows)
     });
@@ -206,18 +261,21 @@ async function callback(q) {
 
   if (action.startsWith("dm:")) {
     delete db.methods[action.slice(3)];
-    await save(db);
+
+    await saveDB(db);
     return send(chat, "Method deleted.");
   }
 
   if (action === "users") {
     const users = Object.values(db.users);
 
-    if (!users.length) return send(chat, "No users yet.");
+    if (!users.length) {
+      return send(chat, "No users yet.");
+    }
 
     for (const u of users.slice(0, 25)) {
       await send(chat,
-        `Name: ${u.name}\nID: ${u.id}\nUsername: @${u.username || "None"}\nStatus: ${u.banned ? "Banned" : "Active"}`,
+        `👤 ${u.name}\nID: ${u.id}\nUsername: @${u.username || "Not set"}\nStatus: ${u.banned ? "BANNED" : "ACTIVE"}`,
         {
           reply_markup: keyboard([[
             {
@@ -228,30 +286,36 @@ async function callback(q) {
         }
       );
     }
+
     return;
   }
 
   if (action.startsWith("ban:")) {
     const id = action.slice(4);
-    if (!db.users[id]) return send(chat, "User not found.");
+
+    if (!db.users[id]) {
+      return send(chat, "User not found.");
+    }
 
     db.users[id].banned = !db.users[id].banned;
-    await save(db);
+
+    await saveDB(db);
 
     return send(chat, "User status updated.");
   }
 }
 
-async function message(msg) {
+// INCOMING MESSAGES
+async function handleMessage(msg, event) {
   if (!msg.from || msg.chat.type !== "private") return;
 
   const id = String(msg.from.id);
   const chat = msg.chat.id;
   const text = msg.text || "";
 
-  const db = await database();
+  const db = await getDB(event);
 
-  if (!admin(id) && db.users[id]?.banned) {
+  if (!isAdmin(id) && db.users[id]?.banned) {
     return send(chat, "You are blocked from this bot.");
   }
 
@@ -263,21 +327,26 @@ async function message(msg) {
       banned: false
     };
 
-    await save(db);
+    await saveDB(db);
 
-    if (ADMIN) {
-      await send(ADMIN,
-        `New user started bot\nName: ${msg.from.first_name || "User"}\nID: ${id}\nUsername: @${msg.from.username || "None"}`
+    if (ADMIN_ID) {
+      await send(ADMIN_ID,
+        `New user started bot\n\nName: ${msg.from.first_name || "User"}\nID: ${id}\nUsername: @${msg.from.username || "Not set"}`
       );
     }
   }
 
-  if (text === "/start") return home(chat, id);
-  if (text === "/panel" && admin(id)) return panel(chat);
+  if (text === "/start") {
+    return home(chat, id);
+  }
+
+  if (text === "/panel" && isAdmin(id)) {
+    return adminPanel(chat);
+  }
 
   const state = db.pending[id];
 
-  if (state && admin(id)) {
+  if (state && isAdmin(id)) {
     if (state.action === "category") {
       const cid = Date.now().toString();
 
@@ -287,7 +356,8 @@ async function message(msg) {
       };
 
       delete db.pending[id];
-      await save(db);
+
+      await saveDB(db);
 
       return send(chat, "✅ Category added successfully.");
     }
@@ -299,7 +369,8 @@ async function message(msg) {
         title: text.slice(0, 100)
       };
 
-      await save(db);
+      await saveDB(db);
+
       return send(chat, "Now send the method script:");
     }
 
@@ -314,7 +385,8 @@ async function message(msg) {
       };
 
       delete db.pending[id];
-      await save(db);
+
+      await saveDB(db);
 
       return send(chat, "✅ Method added successfully.");
     }
@@ -323,26 +395,41 @@ async function message(msg) {
   return send(chat, "Send /start to open the bot.");
 }
 
+// NETLIFY FUNCTION
 exports.handler = async event => {
   try {
-    await connectLambda(event);
-
-    if (event.httpMethod !== "POST") {
-      return { statusCode: 200, body: "Bot active" };
+    if (!TOKEN) {
+      return {
+        statusCode: 500,
+        body: "BOT_TOKEN missing"
+      };
     }
+
+    global.currentEvent = event;
+
+    connectLambda(event);
 
     const update = JSON.parse(event.body || "{}");
 
     if (update.callback_query) {
-      await callback(update.callback_query);
-    } else if (update.message) {
-      await message(update.message);
+      await handleCallback(update.callback_query, event);
     }
 
-    return { statusCode: 200, body: "OK" };
+    if (update.message) {
+      await handleMessage(update.message, event);
+    }
+
+    return {
+      statusCode: 200,
+      body: "OK"
+    };
 
   } catch (error) {
-    console.error(error);
-    return { statusCode: 500, body: "Bot error" };
+    console.error("BOT ERROR:", error);
+
+    return {
+      statusCode: 500,
+      body: "BOT ERROR"
+    };
   }
 };
